@@ -8,6 +8,24 @@ function throwSb(error: { message: string } | null, fallback = 'Erro inesperado'
   throw new Error(error?.message || fallback);
 }
 
+// O PostgREST limita cada resposta (padrão 1000 linhas). Para tabelas que crescem
+// — tarefas (geradas todo dia), lançamentos do placar — buscar sem paginar faz as
+// linhas além do teto "sumirem" da tela (ex.: tarefas após certa data). Este helper
+// busca TODAS as linhas em lotes de 1000 com .range(). O argumento é uma FÁBRICA que
+// devolve uma query nova a cada lote (o .range muta o builder, não dá pra reusar).
+async function fetchAllPaged<T = any>(build: () => any, fallback = 'Erro ao carregar dados'): Promise<T[]> {
+  const PAGE = 1000;
+  const todas: T[] = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await build().range(from, from + PAGE - 1);
+    if (error) throwSb(error, fallback);
+    const lote = (data ?? []) as T[];
+    todas.push(...lote);
+    if (lote.length < PAGE) break;
+  }
+  return todas;
+}
+
 async function sessionEmail(): Promise<string | null> {
   const { data } = await supabase.auth.getUser();
   return data.user?.email ?? null;
@@ -159,9 +177,7 @@ export const authApi = {
 // ==================== TASKS ====================
 export const tasksApi = {
   getAll: async () => {
-    const { data, error } = await supabase.from('tasks').select('*').order('DataLimite', { ascending: true });
-    if (error) throwSb(error);
-    return data ?? [];
+    return fetchAllPaged(() => supabase.from('tasks').select('*').order('DataLimite', { ascending: true }), 'Erro ao carregar tarefas');
   },
 
   create: async (taskData: any) => {
@@ -245,9 +261,7 @@ export const tasksApi = {
 // ==================== TEMPLATES ====================
 export const templatesApi = {
   getAll: async () => {
-    const { data, error } = await supabase.from('task_templates').select('*').order('Titulo');
-    if (error) throwSb(error);
-    return data ?? [];
+    return fetchAllPaged(() => supabase.from('task_templates').select('*').order('Titulo'), 'Erro ao carregar modelos');
   },
 
   create: async (templateData: any) => {
@@ -286,18 +300,18 @@ export const templatesApi = {
 // ==================== LEDGER ====================
 export const ledgerApi = {
   getAll: async (userEmail?: string) => {
-    let q = supabase.from('score_ledger').select('*').order('Data', { ascending: false });
-    if (userEmail) q = q.ilike('UserEmail', userEmail);
-    const { data, error } = await q;
-    if (error) throwSb(error);
-    return data ?? [];
+    return fetchAllPaged(() => {
+      let q = supabase.from('score_ledger').select('*').order('Data', { ascending: false });
+      if (userEmail) q = q.ilike('UserEmail', userEmail);
+      return q;
+    }, 'Erro ao carregar o placar');
   },
 
   getSummary: async () => {
-    const { data, error } = await supabase.from('score_ledger').select('UserEmail, Pontos');
-    if (error) throwSb(error);
+    const data = await fetchAllPaged<{ UserEmail: string; Pontos: number }>(
+      () => supabase.from('score_ledger').select('UserEmail, Pontos'), 'Erro ao carregar o placar');
     const map = new Map<string, number>();
-    for (const r of data ?? []) map.set(r.UserEmail, (map.get(r.UserEmail) ?? 0) + (r.Pontos ?? 0));
+    for (const r of data) map.set(r.UserEmail, (map.get(r.UserEmail) ?? 0) + (r.Pontos ?? 0));
     return Array.from(map, ([UserEmail, Total]) => ({ UserEmail, Total }));
   },
 };
